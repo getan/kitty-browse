@@ -131,8 +131,12 @@ func NewBrowserContext(parent context.Context, opts LaunchOptions) (context.Cont
 	if opts.BrowserOutput != nil && !opts.Private {
 		allocatorOptions = append(allocatorOptions, chromedp.CombinedOutput(opts.BrowserOutput))
 	}
-	if opts.ExecutablePath != "" {
-		allocatorOptions = append(allocatorOptions, chromedp.ExecPath(opts.ExecutablePath))
+	executable := opts.ExecutablePath
+	if executable == "" {
+		executable = defaultExecutablePath()
+	}
+	if executable != "" {
+		allocatorOptions = append(allocatorOptions, chromedp.ExecPath(executable))
 	}
 	if proxyServer != "" {
 		allocatorOptions = append(allocatorOptions, chromedp.ProxyServer(proxyServer))
