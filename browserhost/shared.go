@@ -17,8 +17,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"github.com/getan/kitty-browse/internal/transport"
 )
 
 const SharedProtocol = "kitty-browse-views-v1"
@@ -37,9 +38,6 @@ func ViewID(conversation, instance string) string {
 	sum := sha256.Sum256([]byte(conversation + "\x00" + instance))
 	return hex.EncodeToString(sum[:12])
 }
-
-func SharedSocket(dir string) string   { return filepath.Join(dir, "hub.sock") }
-func ViewSocket(dir, id string) string { return filepath.Join(dir, id+".sock") }
 
 type sharedView struct {
 	ID          string `json:"id"`
@@ -95,55 +93,34 @@ func ServeShared(ctx context.Context, opts SharedOptions) error {
 			return err
 		}
 	}
-	lock, err := sharedLock(filepath.Join(opts.RuntimeDir, "hub.lock"))
+	lock, err := transport.Lock(filepath.Join(opts.RuntimeDir, "hub.lock"))
 	if err != nil {
 		return err
 	}
 	defer lock()
 	socket := SharedSocket(opts.RuntimeDir)
-	if info, err := os.Lstat(socket); err == nil {
-		if info.Mode()&os.ModeSocket == 0 {
-			return errors.New("shared endpoint is not a socket")
-		}
-		conn, dialErr := net.DialTimeout("unix", socket, time.Second)
-		if dialErr == nil {
-			conn.Close()
+	if err := ensureEndpointAvailable(ctx, socket); err != nil {
+		switch {
+		case errors.Is(err, errEndpointLive):
 			return errors.New("shared browser already running")
-		}
-		if !errors.Is(dialErr, syscall.ECONNREFUSED) && !errors.Is(dialErr, os.ErrNotExist) {
-			return dialErr
-		}
-		if err := os.Remove(socket); err != nil {
+		case errors.Is(err, errEndpointNotSocket):
+			return errors.New("shared endpoint is not a socket")
+		default:
 			return err
 		}
-	} else if !os.IsNotExist(err) {
-		return err
 	}
 	token := rand.Text() + rand.Text()
 	if err := writeSharedToken(filepath.Join(opts.StateDir, "hub.auth"), token); err != nil {
 		return err
 	}
-	listener, err := net.Listen("unix", socket)
+	listener, cleanup, err := transport.Listen(socket)
 	if err != nil {
-		return err
-	}
-	if u, ok := listener.(*net.UnixListener); ok {
-		u.SetUnlinkOnClose(false)
-	}
-	info, err := os.Lstat(socket)
-	if err != nil {
-		listener.Close()
 		return err
 	}
 	defer func() {
-		listener.Close()
-		if current, err := os.Lstat(socket); err == nil && os.SameFile(info, current) {
-			_ = os.Remove(socket)
-		}
+		_ = listener.Close()
+		_ = cleanup()
 	}()
-	if err := os.Chmod(socket, 0600); err != nil {
-		return err
-	}
 	lifetime, stopLifetime := context.WithCancel(ctx)
 	defer stopLifetime()
 	s := &sharedServer{opts: opts, token: token, records: make(map[string]sharedRecord), last: time.Now()}
@@ -199,14 +176,14 @@ func secureSharedDir(dir string) error {
 	if err != nil {
 		return err
 	}
-	if !st.IsDir() || !sharedOwned(st) {
+	if !st.IsDir() || !transport.Owned(dir) {
 		return errors.New("shared directory is not owned by this user")
 	}
 	return os.Chmod(dir, 0700)
 }
 
 func writeSharedToken(path, token string) error {
-	if st, err := os.Lstat(path); err == nil && (!st.Mode().IsRegular() || !sharedOwned(st)) {
+	if st, err := os.Lstat(path); err == nil && (!st.Mode().IsRegular() || !transport.Owned(path)) {
 		return errors.New("invalid shared credential file")
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".auth-*")
@@ -219,6 +196,9 @@ func writeSharedToken(path, token string) error {
 		return err
 	}
 	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := prepareReplace(path); err != nil {
 		return err
 	}
 	return os.Rename(f.Name(), path)
@@ -391,23 +371,15 @@ func (s *sharedServer) open(ctx context.Context, req sharedRequest) (sharedView,
 		s.hub = hub
 	}
 	socket := ViewSocket(s.opts.RuntimeDir, req.ID)
-	if st, err := os.Lstat(socket); err == nil {
-		if st.Mode()&os.ModeSocket == 0 {
-			return sharedView{}, errors.New("view endpoint is not a socket")
-		}
-		conn, e := net.DialTimeout("unix", socket, time.Second)
-		if e == nil {
-			conn.Close()
+	if err := ensureEndpointAvailable(ctx, socket); err != nil {
+		switch {
+		case errors.Is(err, errEndpointLive):
 			return sharedView{}, errors.New("view endpoint is already live")
-		}
-		if !errors.Is(e, syscall.ECONNREFUSED) && !errors.Is(e, os.ErrNotExist) {
-			return sharedView{}, e
-		}
-		if err := os.Remove(socket); err != nil {
+		case errors.Is(err, errEndpointNotSocket):
+			return sharedView{}, errors.New("view endpoint is not a socket")
+		default:
 			return sharedView{}, err
 		}
-	} else if !os.IsNotExist(err) {
-		return sharedView{}, err
 	}
 	view, err := s.hub.OpenView(ctx, ViewOptions{Socket: socket, URL: req.URL})
 	if err != nil {
@@ -504,11 +476,14 @@ func connectShared(ctx context.Context, opts SharedOptions, id, url string, reco
 }
 
 func readSharedToken(path string) ([]byte, error) {
+	if err := transport.ValidateFile(path); err != nil {
+		return nil, errors.New("invalid shared credential permissions")
+	}
 	st, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
-	if !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 || !sharedOwned(st) || st.Size() > 256 {
+	if st.Size() > 256 {
 		return nil, errors.New("invalid shared credential permissions")
 	}
 	f, err := os.Open(path)
@@ -557,14 +532,11 @@ func (v *RemoteView) Close() error {
 }
 
 func sharedCall(ctx context.Context, socket, key, path string, body any) ([]byte, error) {
-	st, err := os.Lstat(socket)
-	if err != nil {
-		return nil, err
-	}
-	if st.Mode()&os.ModeSocket == 0 || st.Mode().Perm()&0077 != 0 || !sharedOwned(st) {
+	if err := transport.Validate(socket); err != nil {
 		return nil, errors.New("untrusted shared browser socket")
 	}
 	var encoded []byte
+	var err error
 	if body != nil {
 		encoded, err = json.Marshal(body)
 		if err != nil {
@@ -580,11 +552,11 @@ func sharedCall(ctx context.Context, socket, key, path string, body any) ([]byte
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
-	transport := &http.Transport{Proxy: nil, DialContext: func(c context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(c, "unix", socket)
+	httpTransport := &http.Transport{Proxy: nil, DialContext: func(c context.Context, _, _ string) (net.Conn, error) {
+		return transport.Dial(c, socket)
 	}}
-	defer transport.CloseIdleConnections()
-	resp, err := (&http.Client{Transport: transport}).Do(req)
+	defer httpTransport.CloseIdleConnections()
+	resp, err := (&http.Client{Transport: httpTransport}).Do(req)
 	if err != nil {
 		return nil, err
 	}
