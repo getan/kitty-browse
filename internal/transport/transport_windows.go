@@ -86,7 +86,9 @@ func ValidateFile(path string) error {
 	return nil
 }
 
-// Owned reports whether path's owner SID is the current user's SID.
+// Owned reports whether path is owned by the current user. An elevated process
+// creates objects owned by BUILTIN\Administrators by default, so that owner is
+// accepted only while the current token is actually a member of the group.
 func Owned(path string) bool {
 	descriptor, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
@@ -105,7 +107,15 @@ func Owned(path string) bool {
 	if err != nil || user.User.Sid == nil {
 		return false
 	}
-	return owner.Equals(user.User.Sid)
+	if owner.Equals(user.User.Sid) {
+		return true
+	}
+	administrators, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil || !owner.Equals(administrators) {
+		return false
+	}
+	member, err := token.IsMember(administrators)
+	return err == nil && member
 }
 
 // Lock takes a non-blocking named-mutex lock for path.
