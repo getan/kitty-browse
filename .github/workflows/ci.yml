@@ -25,3 +25,18 @@ jobs:
       # The library packages must keep compiling where the control socket does
       # not exist, because golder embeds them in its Windows build.
       - run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...
+
+  windows:
+    # The named-pipe transport, shared hub and profile lock have Windows-only
+    # implementations and tests; build the whole module and run those tests on
+    # the platform that owns the code path.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.25.x"
+          cache: true
+      - run: go build ./...
+      - run: go test ./internal/transport ./internal/control ./browserhost -count=1
+      - run: go test ./internal/browser -run 'TestProfileLockIsExclusive|TestDefaultExecutablePathExists' -count=1
