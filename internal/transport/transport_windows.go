@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
@@ -110,12 +111,48 @@ func Owned(path string) bool {
 	if owner.Equals(user.User.Sid) {
 		return true
 	}
+	if defaultOwner, err := tokenDefaultOwner(token); err == nil && defaultOwner != nil && owner.Equals(defaultOwner) {
+		return true
+	}
 	administrators, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
 	if err != nil || !owner.Equals(administrators) {
 		return false
 	}
 	member, err := token.IsMember(administrators)
 	return err == nil && member
+}
+
+type tokenOwner struct {
+	Owner *windows.SID
+}
+
+// tokenDefaultOwner returns a copy of the owner SID Windows assigns to new
+// objects from this token. An elevated token normally assigns
+// BUILTIN\Administrators even when the process runs under a user account.
+func tokenDefaultOwner(token windows.Token) (*windows.SID, error) {
+	var size uint32
+	err := windows.GetTokenInformation(token, windows.TokenOwner, nil, 0, &size)
+	if err != nil && !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) {
+		return nil, err
+	}
+	if size == 0 {
+		return nil, errors.New("token owner is empty")
+	}
+	buffer := make([]byte, size)
+	if err := windows.GetTokenInformation(token, windows.TokenOwner, &buffer[0], size, &size); err != nil {
+		return nil, err
+	}
+	owner := (*tokenOwner)(unsafe.Pointer(&buffer[0])).Owner
+	if owner == nil {
+		return nil, errors.New("token owner is nil")
+	}
+	length := int(windows.GetLengthSid(owner))
+	if length <= 0 {
+		return nil, errors.New("token owner SID is invalid")
+	}
+	clone := make([]byte, length)
+	copy(clone, unsafe.Slice((*byte)(unsafe.Pointer(owner)), length))
+	return (*windows.SID)(unsafe.Pointer(&clone[0])), nil
 }
 
 // Lock takes a non-blocking named-mutex lock for path.
