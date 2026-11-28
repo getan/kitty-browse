@@ -5,6 +5,7 @@ go 1.25.0
 toolchain go1.27.3
 
 require (
+	github.com/Microsoft/go-winio v0.6.2
 	github.com/chromedp/cdproto v0.157.8
 	github.com/chromedp/chromedp v0.20.0
 	github.com/kenshaw/rasterm v0.1.17

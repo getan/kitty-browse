@@ -13,11 +13,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/getan/kitty-browse/internal/transport"
 )
 
 const (
@@ -77,18 +78,40 @@ func WithQuit(quit QuitFunc) Option {
 type Server struct {
 	httpServer *http.Server
 	listener   net.Listener
-	socketPath string
-	socketInfo os.FileInfo
+	cleanup    func() error
 
 	closeOnce sync.Once
 	closeErr  error
 }
 
-func newServer(socketPath string, listener net.Listener, socketInfo os.FileInfo, capture CaptureFunc, config serverConfig) *Server {
+// Start creates the platform-local control endpoint and serves the browser API.
+// On Unix endpoint is an owner-only Unix socket path; on Windows it is a named
+// pipe restricted to the current user.
+func Start(endpoint string, capture CaptureFunc, opts ...Option) (*Server, error) {
+	if endpoint == "" {
+		return nil, errors.New("control socket path is empty")
+	}
+	if capture == nil {
+		return nil, errors.New("capture function is nil")
+	}
+	var config serverConfig
+	for _, option := range opts {
+		if option == nil {
+			return nil, errors.New("control option is nil")
+		}
+		option(&config)
+	}
+	listener, cleanup, err := transport.Listen(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	return newServer(listener, cleanup, capture, config), nil
+}
+
+func newServer(listener net.Listener, cleanup func() error, capture CaptureFunc, config serverConfig) *Server {
 	s := &Server{
-		listener:   listener,
-		socketPath: socketPath,
-		socketInfo: socketInfo,
+		listener: listener,
+		cleanup:  cleanup,
 	}
 	s.httpServer = &http.Server{
 		Handler:           controlHandler(capture, config),
@@ -358,14 +381,8 @@ func (s *Server) Close() error {
 				errs = append(errs, err)
 			}
 		}
-		if s.socketPath != "" && s.socketInfo != nil {
-			current, err := os.Lstat(s.socketPath)
-			switch {
-			case err == nil && os.SameFile(s.socketInfo, current):
-				if err := os.Remove(s.socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-					errs = append(errs, err)
-				}
-			case err != nil && !errors.Is(err, os.ErrNotExist):
+		if s.cleanup != nil {
+			if err := s.cleanup(); err != nil {
 				errs = append(errs, err)
 			}
 		}

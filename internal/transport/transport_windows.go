@@ -1,0 +1,156 @@
+//go:build windows
+
+package transport
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/Microsoft/go-winio"
+	"golang.org/x/sys/windows"
+)
+
+const pipePrefix = `\\.\pipe\`
+
+// Listen creates a current-user-only named pipe.
+func Listen(endpoint string) (net.Listener, func() error, error) {
+	if err := Validate(endpoint); err != nil {
+		return nil, nil, err
+	}
+	config := &winio.PipeConfig{}
+	if descriptor := currentUserDescriptor(); descriptor != "" {
+		config.SecurityDescriptor = descriptor
+	}
+	listener, err := winio.ListenPipe(endpoint, config)
+	if err != nil {
+		return nil, nil, fmt.Errorf("listen on control pipe: %w", err)
+	}
+	return listener, func() error { return nil }, nil
+}
+
+// Dial connects to a named pipe.
+func Dial(ctx context.Context, endpoint string) (net.Conn, error) {
+	if err := Validate(endpoint); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	timeout := 3 * time.Second
+	conn, err := winio.DialPipe(endpoint, &timeout)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// Validate checks the opaque endpoint shape without touching the filesystem.
+func Validate(endpoint string) error {
+	if endpoint == "" {
+		return errors.New("control pipe name is empty")
+	}
+	if !strings.HasPrefix(strings.ToLower(endpoint), pipePrefix) {
+		return fmt.Errorf("%s is not a Windows named pipe", endpoint)
+	}
+	name := endpoint[len(pipePrefix):]
+	if name == "" || strings.ContainsAny(name, "\r\n") {
+		return fmt.Errorf("invalid Windows named pipe %q", endpoint)
+	}
+	return nil
+}
+
+// ValidateFile checks an owner-only regular file such as the shared hub token.
+func ValidateFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
+	if !Owned(path) {
+		return fmt.Errorf("%s is not owned by the current user", path)
+	}
+	return nil
+}
+
+// Owned reports whether path's owner SID is the current user's SID.
+func Owned(path string) bool {
+	descriptor, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return false
+	}
+	owner, _, err := descriptor.Owner()
+	if err != nil || owner == nil {
+		return false
+	}
+	var token windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &token); err != nil {
+		return false
+	}
+	defer token.Close()
+	user, err := token.GetTokenUser()
+	if err != nil || user.User.Sid == nil {
+		return false
+	}
+	return owner.Equals(user.User.Sid)
+}
+
+// Lock takes a non-blocking named-mutex lock for path.
+func Lock(path string) (func(), error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(abs)))
+	name := `Local\golder-browser-` + hex.EncodeToString(sum[:8])
+	handle, err := windows.CreateMutex(nil, false, windows.StringToUTF16Ptr(name))
+	if err != nil {
+		if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+			_ = windows.CloseHandle(handle)
+			return nil, fmt.Errorf("lock %s is already held", path)
+		}
+		if handle != 0 {
+			_ = windows.CloseHandle(handle)
+		}
+		return nil, err
+	}
+	return func() {
+		_ = windows.ReleaseMutex(handle)
+		_ = windows.CloseHandle(handle)
+	}, nil
+}
+
+// IsNotRunning reports whether err means no live pipe existed.
+func IsNotRunning(err error) bool {
+	return errors.Is(err, windows.ERROR_FILE_NOT_FOUND) ||
+		errors.Is(err, windows.ERROR_PIPE_BUSY) ||
+		errors.Is(err, windows.ERROR_BROKEN_PIPE) ||
+		errors.Is(err, windows.ERROR_NO_DATA) ||
+		errors.Is(err, os.ErrNotExist)
+}
+
+func currentUserDescriptor() string {
+	var token windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &token); err != nil {
+		return ""
+	}
+	defer token.Close()
+	user, err := token.GetTokenUser()
+	if err != nil || user.User.Sid == nil {
+		return ""
+	}
+	return fmt.Sprintf("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;%s)", user.User.Sid.String())
+}
