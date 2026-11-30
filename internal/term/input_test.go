@@ -25,11 +25,11 @@ func TestParseKeys(t *testing.T) {
 }
 
 func TestParseControlKeys(t *testing.T) {
-	got, err := Parse([]byte{0x0c, 0x12, 0x03})
+	got, err := Parse([]byte{0x0c, 0x12, 0x03, 0x0f})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []Event{{Kind: KeyCtrlL}, {Kind: KeyCtrlR}, {Kind: KeyCtrlC}}
+	want := []Event{{Kind: KeyCtrlL}, {Kind: KeyCtrlR}, {Kind: KeyCtrlC}, {Kind: KeyCtrlO}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("events = %#v, want %#v", got, want)
 	}

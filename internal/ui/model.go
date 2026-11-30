@@ -177,13 +177,13 @@ func (m *Model) Footer(bookmarked bool) string {
 			line = "Resume outcome unknown; inspect status, do not resend"
 		}
 	case state.Busy:
-		line = "Agent observing: " + state.Action + " · manual input ready"
+		line = "Agent observing: " + state.Action + " · manual page input available"
 	case state.Completed:
-		line = "Agent finished: " + state.Action + " · manual input ready"
+		line = "Agent finished: " + state.Action + " · manual page input available"
 	case m.AgentActive:
 		line = "AGENT · " + line
 	default:
-		line = "Manual input ready · " + line
+		line = "Automation idle · manual page input available · " + line
 	}
 	if m.Private {
 		if state.Paused {

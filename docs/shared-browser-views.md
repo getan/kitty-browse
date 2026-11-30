@@ -38,7 +38,10 @@ but leaves that pause in place. Recovery uses the separate, generation-checked
 `browsepane.RunSharedPane` is a terminal operator surface for a RemoteView,
 sharing the existing terminal parsers, toolbar and image encoders. It forwards
 ordinary typing (including q/r/T/W) to the page; Ctrl+L edits the address,
-and Ctrl+Q closes only that view. A paused footer has clickable **Resume
+Ctrl+O hands the current http(s) URL to the system browser, and Ctrl+Q closes
+only that view. The idle footer says "Automation idle · manual page input
+available" rather than claiming the terminal accepts arbitrary input. A paused
+footer has clickable **Resume
 automation** and **Keep paused** buttons. Tab focuses them and Enter/Space
 activates the selected control. Ctrl+G remains an auxiliary shortcut to the
 same checked recovery, not the implementation of the button. The shared pane

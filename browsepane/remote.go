@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"time"
 
 	"github.com/getan/kitty-browse/browserhost"
@@ -31,6 +32,13 @@ type remotePane struct {
 	screen *term.Screen
 	store  *history.Store
 }
+
+// sharedIdleFooter is the shared pane's idle legend. It deliberately says
+// "Automation idle" rather than "Manual input ready": the latter reads like a
+// promise that any terminal input is accepted, while the pane's real contract
+// is that no automatic action is running. Ctrl+O hands the current URL to the
+// system browser without creating another browser view.
+const sharedIdleFooter = "Automation idle · manual page input available · Ctrl+O external · Ctrl+L address · Ctrl+Q close"
 
 func (p *remotePane) refresh(ctx context.Context) error {
 	raw, err := control.Info(ctx, p.view.Socket)
@@ -100,6 +108,16 @@ func (p *remotePane) input(ctx context.Context, in browserhost.OperatorInput) er
 	op, stop := context.WithTimeout(ctx, 3*time.Second)
 	defer stop()
 	return p.view.SendOperatorInput(op, in)
+}
+
+func (p *remotePane) openExternal(ctx context.Context) error {
+	raw := strings.TrimSpace(p.model.URL)
+	if raw == "" {
+		return errors.New("no page URL is available")
+	}
+	op, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	return openExternalURL(op, raw)
 }
 
 func (p *remotePane) command(ctx context.Context, command ui.Action) error {
@@ -247,7 +265,7 @@ func RunSharedPane(ctx context.Context, opts Options, view *browserhost.RemoteVi
 	draw := func() {
 		drawChrome(screen, p.model, p.store)
 		if !p.model.Interaction.Busy && !p.model.Interaction.Paused && !p.model.Editing && p.model.Status == "" {
-			screen.Footer("Manual input ready · Ctrl+L address · Ctrl+Q close view · Ctrl+G resume")
+			screen.Footer(sharedIdleFooter)
 		}
 	}
 	if opts.StartupPhase != nil {
@@ -313,6 +331,15 @@ func RunSharedPane(ctx context.Context, opts Options, view *browserhost.RemoteVi
 			}
 			if ev.Kind == term.KeyCtrlC || ev.Kind == term.KeyCtrlQ {
 				return nil
+			}
+			if ev.Kind == term.KeyCtrlO {
+				if err := p.openExternal(ctx); err != nil {
+					p.model.Status = "Open externally: " + err.Error()
+				} else {
+					p.model.Status = "Opened in system browser"
+				}
+				draw()
+				continue
 			}
 			if command, handled := p.model.HandleFooterKey(ev); handled {
 				if err := p.command(ctx, command); err != nil {
