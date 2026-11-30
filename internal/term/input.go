@@ -28,6 +28,7 @@ const (
 	KeyCtrlC
 	KeyCtrlQ
 	KeyCtrlG
+	KeyCtrlO
 	KeyResize
 	KeyMouse
 	KeyCellPixels
@@ -75,6 +76,8 @@ func ReadEvent(r *bufio.Reader) (Event, error) {
 		return Event{Kind: KeyCtrlQ}, nil
 	case 0x07:
 		return Event{Kind: KeyCtrlG}, nil
+	case 0x0f:
+		return Event{Kind: KeyCtrlO}, nil
 	case 0x0c:
 		return Event{Kind: KeyCtrlL}, nil
 	case 0x12:

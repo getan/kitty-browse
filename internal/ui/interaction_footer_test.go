@@ -12,7 +12,7 @@ func TestInteractionFooter(t *testing.T) {
 		state host.InteractionState
 		want  string
 	}{
-		{host.InteractionState{}, "Manual input ready"},
+		{host.InteractionState{}, "Automation idle"},
 		{host.InteractionState{Busy: true, Action: "click"}, "Agent operating: click"},
 		{host.InteractionState{Busy: true, Action: "snapshot", ReadOnly: true}, "Agent observing: snapshot"},
 		{host.InteractionState{Completed: true, Action: "fill"}, "Agent finished: fill"},
@@ -25,5 +25,16 @@ func TestInteractionFooter(t *testing.T) {
 		if got := m.Footer(false); !strings.Contains(got, tc.want) {
 			t.Fatalf("%+v: %q, want %q", tc.state, got, tc.want)
 		}
+	}
+}
+
+func TestIdleFooterDoesNotClaimManualInputReady(t *testing.T) {
+	m := New("https://example.com")
+	got := m.Footer(false)
+	if strings.Contains(got, "Manual input ready") {
+		t.Fatalf("idle footer still promises terminal input: %q", got)
+	}
+	if !strings.Contains(got, "Automation idle") || !strings.Contains(got, "manual page input available") {
+		t.Fatalf("idle footer is not explicit: %q", got)
 	}
 }
