@@ -19,7 +19,7 @@ type OperatorInput struct {
 	BrowserID string  `json:"browserId"`
 	TabID     string  `json:"tabId"`
 	TargetID  string  `json:"targetId"`
-	Kind      string  `json:"kind"` // pointer-down, pointer-hover, pointer-move, pointer-up, scroll, text, key
+	Kind      string  `json:"kind"` // pointer-down, pointer-hover, pointer-move, pointer-up, pointer-cancel, scroll, text, key
 	X         float64 `json:"x,omitempty"`
 	Y         float64 `json:"y,omitempty"`
 	DeltaY    float64 `json:"deltaY,omitempty"`
@@ -70,6 +70,8 @@ func (h *Host) SendOperatorInput(ctx context.Context, event OperatorInput) error
 			return sess.MouseMove(event.X, event.Y)
 		case "pointer-up":
 			return sess.MouseUp(event.X, event.Y)
+		case "pointer-cancel":
+			return sess.MouseCancel(event.X, event.Y)
 		case "scroll":
 			return sess.ScrollContext(ctx, event.X, event.Y, event.DeltaY)
 		case "text":
@@ -117,7 +119,7 @@ func validateOperatorInput(event OperatorInput) error {
 	}
 	finite := func(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 	switch event.Kind {
-	case "pointer-down", "pointer-hover", "pointer-move", "pointer-up", "scroll":
+	case "pointer-down", "pointer-hover", "pointer-move", "pointer-up", "pointer-cancel", "scroll":
 		if !finite(event.X) || !finite(event.Y) || event.X < 0 || event.Y < 0 || event.X > 32768 || event.Y > 32768 {
 			return errors.New("operator pointer coordinates are invalid")
 		}

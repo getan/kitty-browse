@@ -307,6 +307,13 @@ func (s *Session) MouseUp(x, y float64) error {
 	)
 }
 
+// MouseCancel ends a held press without synthesizing a click.
+func (s *Session) MouseCancel(x, y float64) error {
+	event := mouseButton(input.DispatchMouseEventTypeMouseReleased, x, y, 0)
+	event.ClickCount = 0
+	return s.sendMouse(event)
+}
+
 // InsertText inserts text into the focused element as IME input would. The
 // terminal delivers composed UTF-8 runes, so this is the only safe path for
 // Chinese text: synthesizing one key event per character would require a

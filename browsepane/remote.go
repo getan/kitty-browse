@@ -26,11 +26,18 @@ import (
 )
 
 type remotePane struct {
-	view   *browserhost.RemoteView
-	info   action.Info
-	model  *ui.Model
-	screen *term.Screen
-	store  *history.Store
+	view        *browserhost.RemoteView
+	sendInput   func(context.Context, browserhost.OperatorInput) error
+	info        action.Info
+	model       *ui.Model
+	screen      *term.Screen
+	store       *history.Store
+	shown       action.Target
+	drag        action.Target
+	dragX       float64
+	dragY       float64
+	pageFocused bool
+	inputStatus string
 }
 
 // sharedIdleFooter is the shared pane's idle legend. It deliberately says
@@ -40,17 +47,32 @@ type remotePane struct {
 // system browser without creating another browser view.
 const sharedIdleFooter = "Automation idle · manual page input available · Ctrl+O external · Ctrl+L address · Ctrl+Q close"
 
+func (p *remotePane) activeTarget() action.Target {
+	for _, tab := range p.info.Tabs {
+		if tab.ID == p.info.ActiveTabID && tab.TargetID != "" {
+			return action.Target{BrowserID: p.info.BrowserID, TabID: tab.ID, TargetID: tab.TargetID}
+		}
+	}
+	return action.Target{}
+}
+
+func (p *remotePane) pageReady() bool {
+	return p.shown.TargetID != "" && p.shown == p.activeTarget()
+}
+
 func (p *remotePane) refresh(ctx context.Context) error {
 	raw, err := control.Info(ctx, p.view.Socket)
 	if err != nil {
 		return err
 	}
-	if err := json.Unmarshal(raw, &p.info); err != nil {
+	var info action.Info
+	if err := json.Unmarshal(raw, &info); err != nil {
 		return err
 	}
-	if p.info.BrowserID != p.view.BrowserID {
+	if info.BrowserID != p.view.BrowserID {
 		return errors.New("view endpoint changed identity")
 	}
+	p.info = info
 	p.model.Tabs = nil
 	for i, tab := range p.info.Tabs {
 		p.model.Tabs = append(p.model.Tabs, ui.TabInfo{Title: tab.Title, URL: tab.URL})
@@ -98,16 +120,127 @@ func (p *remotePane) chrome(ctx context.Context, name string, params any, tabID 
 	return nil
 }
 
-func (p *remotePane) input(ctx context.Context, in browserhost.OperatorInput) error {
-	in.BrowserID, in.TabID = p.view.BrowserID, p.info.ActiveTabID
-	for _, tab := range p.info.Tabs {
-		if tab.ID == in.TabID {
-			in.TargetID = tab.TargetID
-		}
-	}
+func (p *remotePane) input(ctx context.Context, target action.Target, in browserhost.OperatorInput) error {
+	in.BrowserID, in.TabID, in.TargetID = target.BrowserID, target.TabID, target.TargetID
 	op, stop := context.WithTimeout(ctx, 3*time.Second)
 	defer stop()
-	return p.view.SendOperatorInput(op, in)
+	return p.sendInput(op, in)
+}
+
+func (p *remotePane) endDrag(ctx context.Context) {
+	if p.drag.TargetID == "" {
+		return
+	}
+	target := p.drag
+	p.drag = action.Target{}
+	// Release an existing gesture on its original tab; never replay a press.
+	if err := p.input(ctx, target, browserhost.OperatorInput{Kind: "pointer-cancel", X: p.dragX, Y: p.dragY}); err != nil {
+		p.inputStatus = "Pointer release unavailable; click the page again"
+	}
+}
+
+func (p *remotePane) capture(ctx context.Context, target action.Target) ([]byte, error) {
+	if target.TargetID == "" {
+		return nil, errors.New("no active tab")
+	}
+	// Unlike /screenshot, the typed capture binds the tab before it runs.
+	raw, _ := json.Marshal(action.Request{ID: "pane-frame", Action: "screenshot", Target: target, TimeoutMS: 2000})
+	raw, err := control.Action(ctx, p.view.Socket, raw)
+	if err != nil {
+		return nil, err
+	}
+	var reply action.Response
+	if err := json.Unmarshal(raw, &reply); err != nil {
+		return nil, err
+	}
+	if !reply.OK {
+		return nil, errors.New("page image unavailable")
+	}
+	if reply.Meta.BrowserID != target.BrowserID || reply.Meta.TabID != target.TabID || reply.Meta.TargetID != target.TargetID {
+		return nil, errors.New("page image target changed")
+	}
+	var result struct {
+		Data []byte `json:"data"`
+	}
+	if err := json.Unmarshal(reply.Result, &result); err != nil || len(result.Data) == 0 {
+		return nil, errors.New("invalid page image")
+	}
+	return result.Data, nil
+}
+
+func (p *remotePane) status(ctx context.Context) (host.InteractionState, error) {
+	var state host.InteractionState
+	raw, _ := json.Marshal(action.Request{ID: "pane-status", Action: "interaction.status", Target: action.Target{BrowserID: p.view.BrowserID}})
+	raw, err := control.Action(ctx, p.view.Socket, raw)
+	if err != nil {
+		return state, err
+	}
+	var reply action.Response
+	if json.Unmarshal(raw, &reply) != nil || !reply.OK || json.Unmarshal(reply.Result, &state) != nil || state.BrowserID != p.view.BrowserID {
+		return state, errors.New("interaction status unavailable")
+	}
+	return state, nil
+}
+
+func (p *remotePane) pageInput(ctx context.Context, in browserhost.OperatorInput, target action.Target) bool {
+	if err := p.input(ctx, target, in); err != nil {
+		// Don't show raw transport or Chromium errors from input handling.
+		p.inputStatus = "Page input not confirmed; check the page before trying again"
+		return false
+	}
+	p.inputStatus = ""
+	return true
+}
+
+func (p *remotePane) pageMouse(ctx context.Context, g term.Geometry, mouse term.MouseEvent) {
+	if mouse.WheelX != 0 || mouse.Button != 0 && mouse.Wheel == 0 && !mouse.Motion {
+		return
+	}
+	if p.drag.TargetID != "" && mouse.Wheel == 0 && (mouse.Motion || !mouse.Press) {
+		x, y, ok := g.CellToPixelClamped(mouse.Col, mouse.Row)
+		if !ok || !p.pageReady() || p.drag != p.shown {
+			p.endDrag(ctx)
+			return
+		}
+		kind := "pointer-move"
+		if !mouse.Motion {
+			kind = "pointer-up"
+			p.drag = action.Target{}
+		}
+		target := p.shown
+		p.dragX, p.dragY = x, y
+		p.pageInput(ctx, browserhost.OperatorInput{Kind: kind, X: x, Y: y}, target)
+		return
+	}
+	if !mouse.Press || mouse.Motion {
+		return
+	}
+	x, y, inside := g.CellToPixel(mouse.Col, mouse.Row)
+	if !inside || !p.pageReady() {
+		return
+	}
+	in := browserhost.OperatorInput{Kind: "pointer-down", X: x, Y: y}
+	if mouse.Wheel != 0 {
+		in.Kind, in.DeltaY = "scroll", scrollPixels(g, mouse.Wheel, 2)
+		p.pageInput(ctx, in, p.shown)
+		return
+	}
+	p.endDrag(ctx)
+	if p.pageInput(ctx, in, p.shown) {
+		p.model.HandleMouse(g.Cols, mouse) // leave address editing on a page press
+		p.model.FocusPage()
+		p.pageFocused = true
+		p.drag, p.dragX, p.dragY = p.shown, x, y
+	}
+}
+
+func (p *remotePane) footerKey(ev term.Event) (ui.Action, bool) {
+	// After a page click, Tab belongs to the page even during a pause.
+	// The footer is still available by mouse or the explicit Ctrl+G shortcut.
+	if ev.Kind == term.KeyMouse || ev.Kind == term.KeyCellPixels || (p.pageFocused && ev.Kind == term.KeyTab) {
+		return ui.Action{}, false
+	}
+	return p.model.HandleFooterKey(ev)
 }
 
 func (p *remotePane) openExternal(ctx context.Context) error {
@@ -206,7 +339,7 @@ func RunSharedPane(ctx context.Context, opts Options, view *browserhost.RemoteVi
 		return err
 	}
 	defer func() { _, _ = fmt.Fprint(opts.Stdout, "\x1b_Ga=d,d=A\x1b\\") }()
-	p := &remotePane{view: view, screen: screen, model: ui.New(""), store: history.NewMemory()}
+	p := &remotePane{view: view, sendInput: view.SendOperatorInput, screen: screen, model: ui.New(""), store: history.NewMemory()}
 	if err := p.refresh(ctx); err != nil {
 		return err
 	}
@@ -223,53 +356,108 @@ func RunSharedPane(ctx context.Context, opts Options, view *browserhost.RemoteVi
 	}
 	defer pump.stop()
 	screen.QueryPixels()
-	resize := make(chan os.Signal, 1)
-	if signals := resizeSignals(); len(signals) > 0 {
-		signal.Notify(resize, signals...)
-		defer signal.Stop(resize)
+	resize := opts.Resize
+	if resize == nil {
+		if signals := resizeSignals(); len(signals) > 0 {
+			ch := make(chan os.Signal, 1)
+			signal.Notify(ch, signals...)
+			defer signal.Stop(ch)
+			resize = ch
+		}
 	}
 	tick := time.NewTicker(150 * time.Millisecond)
 	defer tick.Stop()
 	type frame struct {
-		png    []byte
-		target string
-		err    error
-		status host.InteractionState
+		png        []byte
+		target     action.Target
+		generation uint64
+		err        error
 	}
 	frames := make(chan frame, 1)
+	var generation uint64
 	busy := false
 	capture := func() {
-		if busy {
+		if busy || p.activeTarget().TargetID == "" || geom.ContentRows == 0 {
 			return
 		}
 		busy = true
-		tab := p.info.ActiveTabID
+		target, revision := p.activeTarget(), generation
 		go func() {
-			op, stop := context.WithTimeout(ctx, 10*time.Second)
+			op, stop := context.WithTimeout(ctx, 3*time.Second)
 			defer stop()
-			data, err := control.Capture(op, view.Socket, false)
-			var status host.InteractionState
-			raw, _ := json.Marshal(action.Request{ID: "status", Action: "interaction.status", Params: json.RawMessage(`{}`), Target: action.Target{BrowserID: view.BrowserID}})
-			if response, e := control.Action(op, view.Socket, raw); e == nil {
-				var envelope action.Response
-				if json.Unmarshal(response, &envelope) == nil {
-					_ = json.Unmarshal(envelope.Result, &status)
-				}
-			}
+			data, err := p.capture(op, target)
 			select {
-			case frames <- frame{data, tab, err, status}:
+			case frames <- frame{data, target, revision, err}:
 			case <-ctx.Done():
 			}
 		}()
 	}
+	var observationOK bool
+	var pageGeometry term.Geometry
+	var viewStatus string
+	invalidate := func() {
+		p.endDrag(ctx)
+		p.shown = action.Target{}
+		p.model.FocusPage()
+		generation++
+		viewStatus = "Waiting for current page image"
+		screen.ClearBody()
+	}
+	observe := func() error {
+		previous := p.activeTarget()
+		op, stop := context.WithTimeout(ctx, 350*time.Millisecond)
+		err := p.refresh(op)
+		stop()
+		if err != nil {
+			observationOK = false
+			return err
+		}
+		if previous != p.activeTarget() {
+			invalidate()
+			// Each tab starts with the host's default dimensions. Size the
+			// foreground once, then map against the confirmed image dimensions.
+			if p.activeTarget().TargetID != "" {
+				_ = resizeViewport()
+			}
+		}
+		op, stop = context.WithTimeout(ctx, 350*time.Millisecond)
+		state, err := p.status(op)
+		stop()
+		observationOK = err == nil
+		if err == nil {
+			if state.PauseGeneration > p.model.Interaction.PauseGeneration {
+				p.model.ResumeUnknown = false
+			}
+			p.model.Interaction = state
+		}
+		return nil
+	}
 	draw := func() {
 		drawChrome(screen, p.model, p.store)
-		if !p.model.Interaction.Busy && !p.model.Interaction.Paused && !p.model.Editing && p.model.Status == "" {
+		switch {
+		case p.model.Interaction.Paused:
+			// Keep the generation-checked footer controls visible.
+		case !observationOK:
+			screen.Footer("Browser state unavailable · page input waiting")
+		case p.model.Interaction.Busy && !p.model.Interaction.ReadOnly:
+		case p.model.Editing:
+			screen.Footer("Address editing · Enter navigate · click page or Esc to leave")
+		case p.inputStatus != "":
+			screen.Footer(p.inputStatus)
+		case viewStatus != "" || !p.pageReady():
+			if viewStatus == "" {
+				viewStatus = "Waiting for current page image"
+			}
+			screen.Footer(viewStatus)
+		case p.model.Status == "":
 			screen.Footer(sharedIdleFooter)
 		}
 	}
 	if opts.StartupPhase != nil {
 		opts.StartupPhase("ready")
+	}
+	if err := observe(); err != nil {
+		return err
 	}
 	draw()
 	capture()
@@ -277,53 +465,63 @@ func RunSharedPane(ctx context.Context, opts Options, view *browserhost.RemoteVi
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-pump.done:
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return errors.New("browser pane terminal input closed")
 		case <-tick.C:
-			if err := p.refresh(ctx); err != nil {
+			if err := observe(); err != nil {
 				return err
 			}
 			draw()
 			capture()
 		case f := <-frames:
 			busy = false
-			if f.status.PauseGeneration > p.model.Interaction.PauseGeneration || f.status.PauseGeneration == p.model.Interaction.PauseGeneration && f.status.ResumedGeneration >= p.model.Interaction.ResumedGeneration {
-				if f.status.PauseGeneration > p.model.Interaction.PauseGeneration {
-					p.model.ResumeUnknown = false
-				}
-				p.model.Interaction = f.status
-			}
-			if f.err != nil {
-				p.model.Status = f.err.Error()
-				draw()
+			if f.generation != generation || f.target != p.activeTarget() {
+				capture()
 				continue
 			}
-			if f.target != p.info.ActiveTabID {
+			if f.err != nil {
+				if !p.pageReady() {
+					viewStatus = "Page image unavailable · waiting for a fresh frame"
+				}
+				draw()
 				continue
 			}
 			cfg, err := png.DecodeConfig(bytes.NewReader(f.png))
 			if err != nil || cfg.Width > 8192 || cfg.Height > 8192 || int64(cfg.Width)*int64(cfg.Height) > 16_000_000 {
-				p.model.Status = "Invalid page image"
+				viewStatus = "Invalid page image · waiting for a fresh frame"
 				draw()
 				continue
 			}
 			img, err := png.Decode(bytes.NewReader(f.png))
 			if err != nil {
-				return err
+				viewStatus = "Invalid page image · waiting for a fresh frame"
+				draw()
+				continue
 			}
 			if err := screen.WriteBody(func(out io.Writer) error { return writer.Draw(out, img) }); err != nil {
 				return err
 			}
+			pageGeometry = paneGeometry(rows, cols, pixels, cfg.Width, cfg.Height)
+			p.shown, viewStatus = f.target, ""
 			draw()
 		case <-resize:
-			p.model.CancelFooterPress()
+			invalidate()
 			rows, cols = screen.Refresh()
+			pixels = term.TerminalCellPixels(opts.Stdin, rows, cols)
+			screen.QueryPixels()
 			geom = paneGeometry(rows, cols, pixels, 0, 0)
 			writer, err = render.NewImageWriter(cols, geom.ContentRows, kitty)
 			if err != nil {
 				return err
 			}
 			if err := resizeViewport(); err != nil {
-				p.model.Status = err.Error()
+				viewStatus = "Viewport update unavailable · waiting for page image"
 			}
+			draw()
+			capture()
 		case <-events.Ready():
 			ev, ok := events.Pop()
 			if !ok {
@@ -341,7 +539,7 @@ func RunSharedPane(ctx context.Context, opts Options, view *browserhost.RemoteVi
 				draw()
 				continue
 			}
-			if command, handled := p.model.HandleFooterKey(ev); handled {
+			if command, handled := p.footerKey(ev); handled {
 				if err := p.command(ctx, command); err != nil {
 					p.model.Status = err.Error()
 				}
@@ -349,43 +547,40 @@ func RunSharedPane(ctx context.Context, opts Options, view *browserhost.RemoteVi
 				continue
 			}
 			if ev.Kind == term.KeyCellPixels {
-				pixels = mergeCellPixels(pixels, ev.Pixels, rows, cols)
+				measured := mergeCellPixels(pixels, ev.Pixels, rows, cols)
+				next := paneGeometry(rows, cols, measured, 0, 0)
+				pixels = measured
+				if next.ContentWidthPx != geom.ContentWidthPx || next.ContentHeightPx != geom.ContentHeightPx {
+					invalidate()
+					geom = next
+					_ = resizeViewport()
+					capture()
+				}
 				continue
 			}
 			var command ui.Action
-			if ev.Kind == term.KeyMouse && (ev.Mouse.Row == rows || p.model.FooterMouseActive()) {
+			if ev.Kind == term.KeyMouse && p.drag.TargetID != "" && (ev.Mouse.Motion || !ev.Mouse.Press) {
+				p.pageMouse(ctx, pageGeometry, ev.Mouse)
+			} else if ev.Kind == term.KeyMouse && (ev.Mouse.Row == rows || p.model.FooterMouseActive()) {
+				if ev.Mouse.Press && !ev.Mouse.Motion && ev.Mouse.Button == 0 && ev.Mouse.Wheel == 0 && ev.Mouse.WheelX == 0 {
+					p.pageFocused = false
+				}
 				command = p.model.HandleFooterMouse(cols, rows, ev.Mouse)
 			} else if ev.Kind == term.KeyMouse && ev.Mouse.Row <= term.ChromeRows {
 				command = p.model.HandleMouse(cols, ev.Mouse)
 			} else if ev.Kind == term.KeyMouse {
-				x, y, inside := geom.CellToPixelClamped(ev.Mouse.Col, ev.Mouse.Row)
-				if !inside {
-					continue
+				if observationOK {
+					p.pageMouse(ctx, pageGeometry, ev.Mouse)
 				}
-				in := browserhost.OperatorInput{X: x, Y: y}
-				switch {
-				case ev.Mouse.Wheel != 0:
-					in.Kind, in.DeltaY = "scroll", scrollPixels(geom, ev.Mouse.Wheel, 2)
-				case ev.Mouse.Motion:
-					in.Kind = "pointer-move"
-				case ev.Mouse.Press && ev.Mouse.Button == 0:
-					in.Kind = "pointer-down"
-				case !ev.Mouse.Press && ev.Mouse.Button == 0:
-					in.Kind = "pointer-up"
-				default:
-					continue
-				}
-				if err := p.input(ctx, in); err != nil {
-					p.model.Status = err.Error()
-				}
-				continue
 			} else if p.model.Editing || ev.Kind == term.KeyCtrlL || ev.Kind == term.KeyCtrlR || ev.Kind == term.KeyAltLeft || ev.Kind == term.KeyAltRight {
+				if ev.Kind == term.KeyCtrlL {
+					p.pageFocused = false
+				}
 				command = p.model.Handle(ev)
 			} else if in, ok := remotePageKey(ev); ok {
-				if err := p.input(ctx, in); err != nil {
-					p.model.Status = err.Error()
+				if observationOK && p.pageReady() {
+					p.pageInput(ctx, in, p.shown)
 				}
-				continue
 			}
 			if command.Kind == ui.ActionQuit {
 				return nil

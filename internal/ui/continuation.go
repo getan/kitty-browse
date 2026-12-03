@@ -36,6 +36,13 @@ func (m *Model) FooterMouseActive() bool { return m.footerPress.Kind != ActionNo
 
 func (m *Model) CancelFooterPress() { m.footerPress = Action{} }
 
+// FocusPage clears any recovery button focus before addressing page controls.
+// Selecting a page never changes the automation pause itself.
+func (m *Model) FocusPage() {
+	m.footerFocus = 0
+	m.CancelFooterPress()
+}
+
 // Footer focus is bound when Tab is pressed, not reinterpreted for a later
 // pause. Enter/Space never become an extra page key after selecting a button.
 func (m *Model) HandleFooterKey(ev term.Event) (Action, bool) {

@@ -6,6 +6,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/getan/kitty-browse/browserhost"
+	"github.com/getan/kitty-browse/internal/action"
+	"github.com/getan/kitty-browse/internal/host"
 	"github.com/getan/kitty-browse/internal/term"
 	"github.com/getan/kitty-browse/internal/ui"
 )
@@ -22,6 +25,41 @@ func TestSharedPaneForwardsTypingWithoutBrowserShortcuts(t *testing.T) {
 	}
 	if _, ok := remotePageKey(term.Event{Kind: term.KeyIgnored}); ok {
 		t.Fatal("terminal metadata became page input")
+	}
+}
+
+func TestSharedPanePagePressTransfersFocusAndPinsGesture(t *testing.T) {
+	ctx := context.Background()
+	var got []browserhost.OperatorInput
+	p := &remotePane{model: ui.New("about:blank"), info: action.Info{
+		BrowserID: "view", ActiveTabID: "tab-a",
+		Tabs: []action.TabInfo{{ID: "tab-a", TargetID: "target-a"}, {ID: "tab-b", TargetID: "target-b"}},
+	}, sendInput: func(_ context.Context, in browserhost.OperatorInput) error {
+		got = append(got, in)
+		return nil
+	}}
+	p.shown = p.activeTarget()
+	p.model.Handle(term.Event{Kind: term.KeyCtrlL})
+	p.model.Interaction = host.InteractionState{Paused: true, InstanceEpoch: "view", PauseGeneration: 3, ContinuationVersion: 1}
+	g := paneGeometry(32, 100, term.FallbackCellPixels(32, 100), 1000, 580)
+	press := term.MouseEvent{Col: 8, Row: 5, Press: true}
+	p.pageMouse(ctx, g, press)
+	if len(got) != 1 || got[0].Kind != "pointer-down" || got[0].TargetID != "target-a" || got[0].X != 75 || got[0].Y != 50 || p.model.Editing {
+		t.Fatalf("page press did not map or transfer focus: events=%+v editing=%v", got, p.model.Editing)
+	}
+	if _, handled := p.footerKey(term.Event{Kind: term.KeyTab}); handled || !p.model.Interaction.Paused {
+		t.Fatal("page Tab was intercepted by recovery UI or changed pause")
+	}
+	if recovery, handled := p.footerKey(term.Event{Kind: term.KeyCtrlG}); !handled || recovery.Kind != ui.ActionResumeAutomation || recovery.PauseGeneration != 3 {
+		t.Fatalf("explicit recovery shortcut lost: %+v", recovery)
+	}
+	p.info.ActiveTabID = "tab-b"
+	press.Press = false
+	p.pageMouse(ctx, g, press)
+	press.Press = true
+	p.pageMouse(ctx, g, press) // no frame drawn for B yet
+	if len(got) != 2 || got[1].Kind != "pointer-cancel" || got[1].TargetID != "target-a" {
+		t.Fatalf("stale gesture targeted the wrong frame: %+v", got)
 	}
 }
 
