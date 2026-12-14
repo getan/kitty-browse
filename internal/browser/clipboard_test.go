@@ -14,7 +14,7 @@ func TestClipboardHookOverridesThePageAPIs(t *testing.T) {
 		"navigator.clipboard.write =",
 		`document.execCommand = function(cmd)`,
 		`String(cmd).toLowerCase() === "copy"`,
-		clipboardBinding,
+		clipboardQueue,
 	} {
 		if !strings.Contains(clipboardHook, want) {
 			t.Errorf("the hook does not route %s", want)

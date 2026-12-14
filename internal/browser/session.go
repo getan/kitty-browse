@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
@@ -38,7 +37,7 @@ type Session struct {
 	// clipboardSink receives the text a page asked to copy. Nil until a pane
 	// wires one; the hook stays installed either way, so a session used only
 	// through automation simply drops what the page tried to copy.
-	clipboardSink atomic.Pointer[func(string)]
+	clipboardSink func(string)
 }
 
 // Open starts Chromium, navigates to target and waits for the document body.

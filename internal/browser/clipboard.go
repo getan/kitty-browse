@@ -6,32 +6,38 @@ import (
 
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/page"
-	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
 )
 
-// clipboardBinding is the page-side function the injected hook calls. The name
-// is unlikely to collide with a page's own globals.
-const clipboardBinding = "__kittyBrowseClipboard"
+// clipboardQueue is the page-side array the hook appends to. The pane drains it
+// on its own tick; nothing here depends on CDP delivering an event.
+const clipboardQueue = "__kittyBrowseClipboardQueue"
 
 // clipboardHook runs in every document before the page's own scripts. It gives
-// the page the two clipboard calls it expects, and routes both to the binding.
+// the page the two clipboard calls it expects, and queues both.
 //
 // A browser pane is headless Chromium drawn into a terminal: navigator.clipboard
 // and the deprecated document.execCommand("copy") reach a renderer that has no
 // window to hand text to, so a site's own copy button silently did nothing.
-// Overriding them here is what makes that button work: every write is forwarded
-// to the terminal instead of being dropped.
+// Overriding them here is what makes that button work.
 //
-// The override is deliberately narrow. Reads are untouched (a page still cannot
-// see the clipboard), and a failure to parse our own payload never throws into
-// page code, so a site sees a resolved promise exactly as it did on a browser
-// whose clipboard worked.
+// The queue is a plain array rather than a CDP binding: a binding fires and its
+// notification never reached this process, which is the failure that made the
+// first attempt look installed and still copy nothing. An array the pane reads
+// cannot be missed that way.
+//
+// Reads are untouched (a page still cannot see the clipboard), and a failure
+// inside the override never throws into page code, so a site sees a resolved
+// promise exactly as it did on a browser whose clipboard worked.
 const clipboardHook = `(function(){
   if (window.__kittyBrowseClipboardHook) { return }
   window.__kittyBrowseClipboardHook = true;
+  if (!window.` + clipboardQueue + `) { window.` + clipboardQueue + ` = [] }
   var send = function(text){
-    try { window.` + clipboardBinding + `(String(text == null ? "" : text)) } catch (e) {}
+    try {
+      var s = String(text == null ? "" : text);
+      if (s) { window.` + clipboardQueue + `.push(s) }
+    } catch (e) {}
     return Promise.resolve();
   };
   try {
@@ -68,52 +74,62 @@ const clipboardHook = `(function(){
   } catch (e) {}
 })();`
 
-// clipboardSink receives the text a page asked to copy. It is one per session
-// and is called from the CDP event goroutine.
+// drainClipboardJS returns the queued copies and clears the queue in one step, so
+// a copy is delivered once even if two drains overlap.
+const drainClipboardJS = `(function(){
+  var q = window.` + clipboardQueue + `;
+  if (!q || !q.length) { return "[]" }
+  window.` + clipboardQueue + ` = [];
+  return JSON.stringify(q);
+})()`
+
+// SetClipboardSink receives the text a page asked to copy.
 func (s *Session) SetClipboardSink(fn func(string)) {
 	if s == nil {
 		return
 	}
-	s.clipboardSink.Store(&fn)
+	s.clipboardSink = fn
 }
 
-// installClipboardHook registers the binding and the document hook on an already
-// started target. It runs before the first navigation, so the hook is present in
-// the document the user opens.
+// installClipboardHook registers the document hook on an already started target.
+// It runs before the first navigation, so the hook is present in the document
+// the person opens.
 func (s *Session) installClipboardHook() error {
 	if s == nil || s.ctx == nil {
 		return nil
 	}
 	return chromedp.Do(s.ctx, chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
-		// The binding survives reloads and reaches contexts created later.
-		if _, err := cdp.Call(ctx, t, runtime.AddBinding, runtime.AddBindingParams{Name: clipboardBinding}); err != nil {
-			return err
-		}
-		if _, err := cdp.Call(ctx, t, page.AddScriptToEvaluateOnNewDocument, page.AddScriptToEvaluateOnNewDocumentParams{Source: clipboardHook}); err != nil {
-			return err
-		}
-		go s.watchClipboard(ctx, t)
-		return nil
+		_, err := cdp.Call(ctx, t, page.AddScriptToEvaluateOnNewDocument,
+			page.AddScriptToEvaluateOnNewDocumentParams{Source: clipboardHook})
+		return err
 	}))
 }
 
-// watchClipboard delivers binding calls to the sink for the life of the target.
-func (s *Session) watchClipboard(ctx context.Context, t cdp.Session) {
-	for e, err := range cdp.Events(ctx, t, runtime.BindingCalled) {
-		if err != nil {
-			return
-		}
-		if e.Name != clipboardBinding {
-			continue
-		}
-		var text string
-		// The binding takes one string argument; a page that sends something
-		// else gets no copy rather than a guessed one.
-		if json.Unmarshal([]byte(e.Payload), &text) != nil {
-			continue
-		}
-		if sink := s.clipboardSink.Load(); sink != nil {
-			(*sink)(text)
+// DrainClipboard delivers every copy the page queued since the last drain.
+// It is called from the pane's tick, so a copy costs no extra goroutine and
+// nothing depends on an event arriving.
+//
+// The evaluation runs on the session's own chromedp context. A caller's plain
+// context is not one chromedp can drive, and passing one made the drain fail
+// while the queue on the page sat full: the copy worked and nothing arrived.
+// The error is returned rather than swallowed so that failure cannot be silent
+// a second time.
+func (s *Session) DrainClipboard() error {
+	if s == nil || s.clipboardSink == nil {
+		return nil
+	}
+	raw, err := chromedp.Run(s.ctx, chromedp.Evaluate[string](drainClipboardJS))
+	if err != nil {
+		return err
+	}
+	var texts []string
+	if err := json.Unmarshal([]byte(raw), &texts); err != nil {
+		return err
+	}
+	for _, text := range texts {
+		if text != "" {
+			s.clipboardSink(text)
 		}
 	}
+	return nil
 }

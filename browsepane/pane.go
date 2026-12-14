@@ -616,6 +616,11 @@ func runPane(ctx context.Context, opts Options) error {
 			if debugLog.Load() != nil {
 				debugf("perf input=%+v scroll=%+v render=%+v", events.Stats(), scroller.Stats(), stream.Stats())
 			}
+			// A page's copy is queued in the document; take it here, on the tick
+			// the loop already owns, so nothing depends on an event arriving.
+			if err := sess.DrainClipboard(); err != nil {
+				debugf("clipboard drain: %v", err)
+			}
 			if scroller.Busy() || events.Stats().Pending != 0 {
 				continue // Don't compete with a gesture for CDP round trips.
 			}
