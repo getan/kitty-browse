@@ -3,6 +3,7 @@
 package term
 
 import (
+	"encoding/base64"
 	"fmt"
 	"io"
 	"os"
@@ -101,6 +102,26 @@ func (s *Screen) QueryPixels() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, _ = io.WriteString(s.out, "\x1b[14t\x1b[16t")
+}
+
+// Clipboard asks the terminal to put text on the system clipboard, with OSC 52.
+//
+// A browser pane is headless Chromium whose pixels are drawn into the terminal,
+// so there is no window for Chromium to hand a copy to: a page's own copy button
+// and Cmd+C both end inside a renderer that has nowhere to put the text. OSC 52
+// is that exit. The terminal may ignore it — and a terminal that does is asked
+// nothing again — but the escape is the only channel a pane has.
+//
+// The payload is base64 because OSC 52 requires it, and it rides the alternate
+// screen the page is drawn on, which is the screen the escape is addressed to.
+func (s *Screen) Clipboard(text string) {
+	if s == nil || text == "" {
+		return
+	}
+	encoded := base64.StdEncoding.EncodeToString([]byte(text))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, _ = fmt.Fprintf(s.out, "\x1b]52;c;%s\x07", encoded)
 }
 
 // Chrome draws exactly the two styled chrome lines. ANSI escapes are preserved

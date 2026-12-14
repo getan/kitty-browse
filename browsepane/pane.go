@@ -397,6 +397,10 @@ func runPane(ctx context.Context, opts Options) error {
 			return err
 		}
 		sess, model = nextSession, nextModel
+		// Every page copy goes out as OSC 52 from the terminal this pane drew.
+		// The sink is re-armed per activation so a tab switched away from and
+		// back keeps working; it is cheap because it only stores a closure.
+		sess.SetClipboardSink(func(text string) { screen.Clipboard(text) })
 		stream = next
 		lastImage = nil
 		lastStill, lastStillFor = time.Time{}, time.Time{}

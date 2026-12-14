@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
@@ -34,6 +35,10 @@ type Session struct {
 	automation   *automationState
 	viewportMu   sync.Mutex
 	viewport     image.Point
+	// clipboardSink receives the text a page asked to copy. Nil until a pane
+	// wires one; the hook stays installed either way, so a session used only
+	// through automation simply drops what the page tried to copy.
+	clipboardSink atomic.Pointer[func(string)]
 }
 
 // Open starts Chromium, navigates to target and waits for the document body.
@@ -77,6 +82,12 @@ func openWith(parent, operation context.Context, target string, timeout time.Dur
 	if err := applyIdentity(ctx); err != nil {
 		s.Close()
 		return nil, err
+	}
+	// Before the first load: the hook has to be present in the document the
+	// person opens, not only in the ones that follow a reload.
+	if err := s.installClipboardHook(); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("install clipboard hook: %w", err)
 	}
 	if err := s.StartObservation(); err != nil {
 		s.Close()
