@@ -244,6 +244,66 @@ func (h *Host) Close() error {
 	return h.shutdown()
 }
 
+// beginAutomaticClose is a non-blocking, atomic pause/busy fence. Only the
+// shared owner's lifecycle code calls it; explicit operator close is separate.
+func (h *Host) beginAutomaticClose() string {
+	if h == nil || h.bridge == nil || h.quit == nil {
+		return "unknown"
+	}
+	state := h.bridge.BeginAutomaticClose()
+	if state == "closing" {
+		h.quit.Request()
+	}
+	return state
+}
+
+func (h *Host) reservePaneDetach() string {
+	if h == nil || h.bridge == nil || h.quit == nil {
+		return "unknown"
+	}
+	return h.bridge.ReservePaneDetach()
+}
+
+func (h *Host) finishPaneDetach(last bool) string {
+	if h == nil || h.bridge == nil || h.quit == nil {
+		return "unknown"
+	}
+	state := h.bridge.FinishPaneDetach(last)
+	if state == "closing" {
+		h.quit.Request()
+	}
+	return state
+}
+
+func (h *Host) cancelPaneDetach(protect bool) {
+	if h != nil && h.bridge != nil {
+		h.bridge.CancelPaneDetach(protect)
+	}
+}
+
+// CloseIfIdle is for automatic owner teardown, never for an explicit user
+// close. Pause and active interaction are checked atomically before quit.
+func (h *Host) CloseIfIdle(ctx context.Context) (string, error) {
+	if ctx == nil || ctx.Err() != nil {
+		return "unknown", errors.New("browser cleanup context is unavailable")
+	}
+	state := h.beginAutomaticClose()
+	if state != "closing" {
+		return state, nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- h.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			return "unknown", err
+		}
+		return "closed", nil
+	case <-ctx.Done():
+		return "unknown", ctx.Err()
+	}
+}
+
 func (h *Host) shutdown() error {
 	h.closeOnce.Do(func() {
 		h.bridge.CloseInteraction()

@@ -14,7 +14,7 @@ import (
 )
 
 func fakeSessionHost(socket string) *Host {
-	h := &Host{socket: socket, quit: host.NewQuit(), done: make(chan struct{}), cancel: func() {}}
+	h := &Host{socket: socket, bridge: host.NewBridge(socket), quit: host.NewQuit(), done: make(chan struct{}), cancel: func() {}}
 	go func() {
 		<-h.quit.Done()
 		close(h.done)

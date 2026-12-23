@@ -46,6 +46,7 @@ type interactionState struct {
 	receipts   map[string]continuationReceipt
 	retryAfter time.Time
 	closed     bool
+	detaching  bool
 }
 
 func (b *Bridge) Interaction() InteractionState {
@@ -66,7 +67,10 @@ func (b *Bridge) Interaction() InteractionState {
 			out.Action, out.ReadOnly = call.action, !call.mutating
 		}
 	}
-	out.Busy = selected != 0
+	out.Busy = selected != 0 || s.detaching
+	if selected == 0 && s.detaching {
+		out.Action = "pane.detach"
+	}
 	if !out.Busy && time.Since(s.completed) < time.Second {
 		out.Completed, out.Action = true, s.last
 	}
@@ -93,6 +97,10 @@ func (b *Bridge) beginInteractionFor(name string, mutating bool, epoch uint64, o
 	if s.closed {
 		s.mu.Unlock()
 		return nil, ClientError("target_closed", "browser view is closed")
+	}
+	if s.detaching {
+		s.mu.Unlock()
+		return nil, ClientError("browser_busy", "a browser pane is releasing its owner")
 	}
 	if mutating && !operator && name != "quit" && time.Now().Before(s.retryAfter) && s.paused == "" {
 		s.paused, s.source = "rate_limited", "detector"
@@ -131,12 +139,16 @@ func (b *Bridge) Pause(reason string) {
 	b.pauseFrom(reason, source)
 }
 
-func (b *Bridge) pauseFrom(reason, source string) {
+func (b *Bridge) pauseFrom(reason, source string) bool {
 	b.interaction.mu.Lock()
+	defer b.interaction.mu.Unlock()
+	if b.interaction.closed || b.interaction.detaching {
+		return false
+	}
 	b.interaction.paused = reason
 	b.interaction.pauseEpoch++
 	b.interaction.source = source
-	b.interaction.mu.Unlock()
+	return true
 }
 
 // Resume never replays an interrupted or rejected action.
@@ -282,6 +294,93 @@ func (b *Bridge) NoteInputConflict() {
 	b.interaction.mu.Lock()
 	b.interaction.conflict = time.Now().Add(time.Second)
 	b.interaction.mu.Unlock()
+}
+
+// BeginAutomaticClose fences new activity in the same critical section as
+// pause and manual input. A protected or busy view is never closed by an owner
+// timeout or automatic cleanup. Explicit user-initiated close is separate.
+func (b *Bridge) BeginAutomaticClose() string {
+	if b == nil {
+		return "unknown"
+	}
+	s := &b.interaction
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return "closing"
+	}
+	if s.paused != "" || time.Now().Before(s.retryAfter) {
+		return "protected"
+	}
+	if len(s.active) != 0 || s.detaching {
+		return "busy"
+	}
+	s.closed = true
+	s.pauseEpoch++
+	clear(s.receipts)
+	return "closing"
+}
+
+// ReservePaneDetach prevents a new takeover or mutation from racing a graceful
+// request for one pane owner to leave a still-shared view.
+func (b *Bridge) ReservePaneDetach() string {
+	if b == nil {
+		return "unknown"
+	}
+	s := &b.interaction
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return "closing"
+	}
+	if s.paused != "" || time.Now().Before(s.retryAfter) {
+		return "protected"
+	}
+	if len(s.active) != 0 || s.detaching {
+		return "busy"
+	}
+	s.detaching = true
+	return "reserved"
+}
+
+// FinishPaneDetach is called only after the pane stopped its input worker and
+// closed its screen. A shared view stays reserved until exit is acknowledged.
+func (b *Bridge) FinishPaneDetach(last bool) string {
+	if b == nil {
+		return "unknown"
+	}
+	s := &b.interaction
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.detaching || s.closed {
+		return "unknown"
+	}
+	if !last {
+		return "detached"
+	}
+	s.detaching, s.closed = false, true
+	s.pauseEpoch++
+	clear(s.receipts)
+	return "closing"
+}
+
+// CancelPaneDetach releases a reservation. If delivery was ambiguous, keep the
+// view paused for human inspection instead of resuming automation silently.
+func (b *Bridge) CancelPaneDetach(protect bool) {
+	if b == nil {
+		return
+	}
+	s := &b.interaction
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.detaching {
+		return
+	}
+	s.detaching = false
+	if protect && !s.closed {
+		s.paused, s.source = "pane_detach_unconfirmed", "operator"
+		s.pauseEpoch++
+	}
 }
 
 // Closing a view revokes decisions and receipts in the same critical section

@@ -40,6 +40,18 @@ type remotePane struct {
 	inputStatus string
 }
 
+// A trusted parent may have already released this pane's exact owner lease.
+// Query its receipt only; never send another quit after an ambiguous close.
+func ownerAlreadyReleased(view *browserhost.RemoteView) bool {
+	if view == nil || !view.Owns() {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	state, err := view.OwnerOutcome(ctx)
+	return err == nil && (state == "closing" || state == "detached")
+}
+
 // sharedIdleFooter is the shared pane's idle legend. It deliberately says
 // "Automation idle" rather than "Manual input ready": the latter reads like a
 // promise that any terminal input is accepted, while the pane's real contract
@@ -320,7 +332,13 @@ func RunSharedPane(ctx context.Context, opts Options, view *browserhost.RemoteVi
 	if view == nil {
 		return errors.New("shared pane requires a view")
 	}
-	defer view.Close()
+	if view.Owns() || view.LegacyOwner() {
+		defer func() {
+			if err := view.Close(); err != nil {
+				fmt.Fprintf(opts.Stderr, "browser owner cleanup: %v\n", err)
+			}
+		}()
+	}
 	screen, err := term.Open(opts.Stdin, opts.Stdout)
 	if err != nil {
 		return err
@@ -328,7 +346,7 @@ func RunSharedPane(ctx context.Context, opts Options, view *browserhost.RemoteVi
 	defer screen.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stopLease := view.KeepAlive(ctx)
+	stopLease, ownerStop := view.KeepAlivePane(ctx)
 	defer stopLease()
 	kitty := term.QueryKittyGraphics(opts.Stdin, opts.Stdout)
 	rows, cols := screen.Size()
@@ -341,6 +359,9 @@ func RunSharedPane(ctx context.Context, opts Options, view *browserhost.RemoteVi
 	defer func() { _, _ = fmt.Fprint(opts.Stdout, "\x1b_Ga=d,d=A\x1b\\") }()
 	p := &remotePane{view: view, sendInput: view.SendOperatorInput, screen: screen, model: ui.New(""), store: history.NewMemory()}
 	if err := p.refresh(ctx); err != nil {
+		if ownerAlreadyReleased(view) {
+			return nil
+		}
 		return err
 	}
 	resizeViewport := func() error {
@@ -457,6 +478,9 @@ func RunSharedPane(ctx context.Context, opts Options, view *browserhost.RemoteVi
 		opts.StartupPhase("ready")
 	}
 	if err := observe(); err != nil {
+		if ownerAlreadyReleased(view) {
+			return nil
+		}
 		return err
 	}
 	draw()
@@ -465,6 +489,8 @@ func RunSharedPane(ctx context.Context, opts Options, view *browserhost.RemoteVi
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-ownerStop:
+			return nil // defers stop input/screen before releasing this owner
 		case <-pump.done:
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -472,6 +498,9 @@ func RunSharedPane(ctx context.Context, opts Options, view *browserhost.RemoteVi
 			return errors.New("browser pane terminal input closed")
 		case <-tick.C:
 			if err := observe(); err != nil {
+				if ownerAlreadyReleased(view) {
+					return nil
+				}
 				return err
 			}
 			draw()

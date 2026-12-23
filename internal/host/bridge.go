@@ -187,7 +187,9 @@ func (b *Bridge) execute(ctx context.Context, raw json.RawMessage, operator bool
 			if !operator && (params.Reason == "user_requested" || params.Reason == "assistance_required") {
 				reason = params.Reason
 			}
-			b.pauseFrom(reason, source)
+			if !b.pauseFrom(reason, source) {
+				return respond(target, nil, ClientError("browser_busy", "browser pane is closing or releasing its owner"))
+			}
 		case "interaction.resume":
 			return respond(target, nil, ClientError("browser_continuation_required", "use the local Resume automation button; automation cannot clear a pause"))
 		}
