@@ -92,7 +92,12 @@ func openWith(parent, operation context.Context, target string, timeout time.Dur
 		s.Close()
 		return nil, err
 	}
-	loadErr := s.load(operation, target, timeout)
+	var loadErr error
+	if bestEffort && (strings.HasPrefix(target, "https://") || strings.HasPrefix(target, "http://")) {
+		loadErr = s.loadInitialPage(operation, target, timeout)
+	} else {
+		loadErr = s.load(operation, target, timeout)
+	}
 	// A failed load is only fatal when the tab did not survive it. Chromium
 	// answers net::ERR_* with its own error page, whose document has no body:
 	// Sync can fail there even though the tab, the browser and the target are
