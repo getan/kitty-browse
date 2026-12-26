@@ -61,27 +61,42 @@ func (h *Host) SendOperatorInput(ctx context.Context, event OperatorInput) error
 	}
 	target := action.Target{BrowserID: event.BrowserID, TabID: event.TabID, TargetID: event.TargetID}
 	return h.bridge.ManualTarget(ctx, target, func(sess *browser.Session) error {
-		switch event.Kind {
-		case "pointer-down":
-			return sess.MouseDown(event.X, event.Y)
-		case "pointer-hover":
-			return sess.MouseHover(event.X, event.Y)
-		case "pointer-move":
-			return sess.MouseMove(event.X, event.Y)
-		case "pointer-up":
-			return sess.MouseUp(event.X, event.Y)
-		case "pointer-cancel":
-			return sess.MouseCancel(event.X, event.Y)
-		case "scroll":
-			return sess.ScrollContext(ctx, event.X, event.Y, event.DeltaY)
-		case "text":
-			return sess.InsertText(event.Text)
-		case "key":
-			return sess.KeyPress(event.Key)
-		default:
-			return errors.New("unsupported operator input")
-		}
+		return dispatchOperatorInput(ctx, sess, event)
 	})
+}
+
+type operatorInputSession interface {
+	MouseDownContext(context.Context, float64, float64) error
+	MouseHoverContext(context.Context, float64, float64) error
+	MouseMoveContext(context.Context, float64, float64) error
+	MouseUpContext(context.Context, float64, float64) error
+	MouseCancelContext(context.Context, float64, float64) error
+	ScrollContext(context.Context, float64, float64, float64) error
+	InsertTextContext(context.Context, string) error
+	KeyPressContext(context.Context, string) error
+}
+
+func dispatchOperatorInput(ctx context.Context, sess operatorInputSession, event OperatorInput) error {
+	switch event.Kind {
+	case "pointer-down":
+		return sess.MouseDownContext(ctx, event.X, event.Y)
+	case "pointer-hover":
+		return sess.MouseHoverContext(ctx, event.X, event.Y)
+	case "pointer-move":
+		return sess.MouseMoveContext(ctx, event.X, event.Y)
+	case "pointer-up":
+		return sess.MouseUpContext(ctx, event.X, event.Y)
+	case "pointer-cancel":
+		return sess.MouseCancelContext(ctx, event.X, event.Y)
+	case "scroll":
+		return sess.ScrollContext(ctx, event.X, event.Y, event.DeltaY)
+	case "text":
+		return sess.InsertTextContext(ctx, event.Text)
+	case "key":
+		return sess.KeyPressContext(ctx, event.Key)
+	default:
+		return errors.New("unsupported operator input")
+	}
 }
 
 // OperatorAction lets a trusted surface use browser chrome while automation is

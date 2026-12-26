@@ -14,8 +14,11 @@ func TestInteractionFooter(t *testing.T) {
 	}{
 		{host.InteractionState{}, "Automation idle"},
 		{host.InteractionState{Busy: true, Action: "click"}, "Agent operating: click"},
+		{host.InteractionState{Busy: true, Action: "operator.input"}, "Manual input in progress"},
+		{host.InteractionState{Busy: true, Action: "operator.input", Paused: true}, "Manual input in progress"},
 		{host.InteractionState{Busy: true, Action: "snapshot", ReadOnly: true}, "Agent observing: snapshot"},
 		{host.InteractionState{Completed: true, Action: "fill"}, "Agent finished: fill"},
+		{host.InteractionState{Completed: true, Action: "operator.input"}, "Manual input finished"},
 		{host.InteractionState{Paused: true, Reason: "captcha"}, "Automation paused: captcha"},
 		{host.InteractionState{Busy: true, Action: "click", InputConflict: true}, "input ignored"},
 		{host.InteractionState{Busy: true, Action: "click", Paused: true}, "please wait"},

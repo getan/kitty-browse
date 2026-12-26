@@ -151,6 +151,11 @@ func (m *Model) Footer(bookmarked bool) string {
 	line := m.footer(bookmarked)
 	state := m.Interaction
 	switch {
+	case state.Busy && state.Action == "operator.input":
+		line = "Manual input in progress · please wait"
+		if state.InputConflict {
+			line += " · some input was not sent; check the page"
+		}
 	case state.Busy && !state.ReadOnly:
 		line = "Agent operating: " + state.Action + " · please wait"
 		if state.InputConflict {
@@ -178,6 +183,8 @@ func (m *Model) Footer(bookmarked bool) string {
 		}
 	case state.Busy:
 		line = "Agent observing: " + state.Action + " · manual page input available"
+	case state.Completed && state.Action == "operator.input":
+		line = "Manual input finished · manual page input available"
 	case state.Completed:
 		line = "Agent finished: " + state.Action + " · manual page input available"
 	case m.AgentActive:

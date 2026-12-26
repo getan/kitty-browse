@@ -272,15 +272,55 @@ func mouseButton(typ input.DispatchMouseEventType, x, y float64, buttons int64) 
 	}
 }
 
-func (s *Session) sendMouse(events ...input.DispatchMouseEventParams) error {
-	return chromedp.Do(s.ctx, chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
-		for _, event := range events {
-			if _, err := cdp.Call(ctx, t, dispatchMouseEvent, event); err != nil {
-				return err
-			}
+// Manual input is bounded even if the caller does not supply a deadline. A
+// canceled CDP call may already have reached the page; never replay it here.
+const manualInputTimeout = 3 * time.Second
+
+// runInput derives the operation from the tab lifetime while also observing
+// the caller's cancellation. Canceling one input must not close the tab.
+func (s *Session) runInput(caller context.Context, timeout time.Duration, run func(context.Context) error) error {
+	if caller == nil {
+		caller = context.Background()
+	}
+	if err := caller.Err(); err != nil {
+		return err
+	}
+	op, cancel := context.WithTimeout(s.ctx, timeout)
+	stop := context.AfterFunc(caller, cancel)
+	defer func() {
+		stop()
+		cancel()
+	}()
+	if err := caller.Err(); err != nil {
+		return err
+	}
+	err := run(op)
+	if err != nil {
+		if callerErr := caller.Err(); callerErr != nil {
+			return callerErr
 		}
-		return nil
-	}))
+		if opErr := op.Err(); opErr != nil {
+			return opErr
+		}
+	}
+	return err
+}
+
+func (s *Session) sendMouse(events ...input.DispatchMouseEventParams) error {
+	return s.sendMouseContext(s.ctx, events...)
+}
+
+func (s *Session) sendMouseContext(caller context.Context, events ...input.DispatchMouseEventParams) error {
+	return s.runInput(caller, manualInputTimeout, func(op context.Context) error {
+		return chromedp.Do(op, chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
+			for _, event := range events {
+				if _, err := cdp.Call(ctx, t, dispatchMouseEvent, event); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+	})
 }
 
 // Click sends a left click at viewport CSS coordinates: move, press, release.
@@ -298,7 +338,12 @@ func (s *Session) Click(x, y float64) error {
 // only respond to this press/move/release sequence; a plain click cannot move
 // them.
 func (s *Session) MouseDown(x, y float64) error {
-	return s.sendMouse(
+	return s.MouseDownContext(s.ctx, x, y)
+}
+
+// MouseDownContext is MouseDown with caller cancellation.
+func (s *Session) MouseDownContext(ctx context.Context, x, y float64) error {
+	return s.sendMouseContext(ctx,
 		mouseMoved(x, y, 0),
 		mouseButton(input.DispatchMouseEventTypeMousePressed, x, y, 1),
 	)
@@ -306,17 +351,32 @@ func (s *Session) MouseDown(x, y float64) error {
 
 // MouseHover moves the pointer without pressing a button.
 func (s *Session) MouseHover(x, y float64) error {
-	return s.sendMouse(mouseMoved(x, y, 0))
+	return s.MouseHoverContext(s.ctx, x, y)
+}
+
+// MouseHoverContext is MouseHover with caller cancellation.
+func (s *Session) MouseHoverContext(ctx context.Context, x, y float64) error {
+	return s.sendMouseContext(ctx, mouseMoved(x, y, 0))
 }
 
 // MouseMove drags the left button to x,y.
 func (s *Session) MouseMove(x, y float64) error {
-	return s.sendMouse(mouseMoved(x, y, 1))
+	return s.MouseMoveContext(s.ctx, x, y)
+}
+
+// MouseMoveContext is MouseMove with caller cancellation.
+func (s *Session) MouseMoveContext(ctx context.Context, x, y float64) error {
+	return s.sendMouseContext(ctx, mouseMoved(x, y, 1))
 }
 
 // MouseUp releases the left button at x,y.
 func (s *Session) MouseUp(x, y float64) error {
-	return s.sendMouse(
+	return s.MouseUpContext(s.ctx, x, y)
+}
+
+// MouseUpContext is MouseUp with caller cancellation.
+func (s *Session) MouseUpContext(ctx context.Context, x, y float64) error {
+	return s.sendMouseContext(ctx,
 		mouseMoved(x, y, 1),
 		mouseButton(input.DispatchMouseEventTypeMouseReleased, x, y, 0),
 	)
@@ -324,9 +384,14 @@ func (s *Session) MouseUp(x, y float64) error {
 
 // MouseCancel ends a held press without synthesizing a click.
 func (s *Session) MouseCancel(x, y float64) error {
+	return s.MouseCancelContext(s.ctx, x, y)
+}
+
+// MouseCancelContext is MouseCancel with caller cancellation.
+func (s *Session) MouseCancelContext(ctx context.Context, x, y float64) error {
 	event := mouseButton(input.DispatchMouseEventTypeMouseReleased, x, y, 0)
 	event.ClickCount = 0
-	return s.sendMouse(event)
+	return s.sendMouseContext(ctx, event)
 }
 
 // InsertText inserts text into the focused element as IME input would. The
@@ -334,13 +399,20 @@ func (s *Session) MouseCancel(x, y float64) error {
 // Chinese text: synthesizing one key event per character would require a
 // keyboard layout that does not exist.
 func (s *Session) InsertText(value string) error {
+	return s.InsertTextContext(s.ctx, value)
+}
+
+// InsertTextContext is InsertText with caller cancellation.
+func (s *Session) InsertTextContext(caller context.Context, value string) error {
 	if value == "" {
 		return nil
 	}
-	return chromedp.Do(s.ctx, chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
-		_, err := cdp.Call(ctx, t, input.InsertText, input.InsertTextParams{Text: value})
-		return err
-	}))
+	return s.runInput(caller, manualInputTimeout, func(op context.Context) error {
+		return chromedp.Do(op, chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
+			_, err := cdp.Call(ctx, t, input.InsertText, input.InsertTextParams{Text: value})
+			return err
+		}))
+	})
 }
 
 // pageKey describes a non-printing key a focused page field can receive.
@@ -368,6 +440,11 @@ var pageEditingKeys = map[string]pageKey{
 
 // KeyPress sends one editing key to the page's focused element.
 func (s *Session) KeyPress(name string) error {
+	return s.KeyPressContext(s.ctx, name)
+}
+
+// KeyPressContext is KeyPress with caller cancellation.
+func (s *Session) KeyPressContext(caller context.Context, name string) error {
 	def, ok := pageEditingKeys[name]
 	if !ok {
 		return fmt.Errorf("unsupported page key %q", name)
@@ -376,19 +453,21 @@ func (s *Session) KeyPress(name string) error {
 	if def.text != "" {
 		typ = input.DispatchKeyEventTypeKeyDown
 	}
-	return chromedp.Do(s.ctx, chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
-		if _, err := cdp.Call(ctx, t, dispatchKeyEvent, input.DispatchKeyEventParams{
-			Type: typ, Key: def.key, Code: def.code, Text: def.text,
-			WindowsVirtualKeyCode: def.vk, NativeVirtualKeyCode: def.vk,
-		}); err != nil {
+	return s.runInput(caller, manualInputTimeout, func(op context.Context) error {
+		return chromedp.Do(op, chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
+			if _, err := cdp.Call(ctx, t, dispatchKeyEvent, input.DispatchKeyEventParams{
+				Type: typ, Key: def.key, Code: def.code, Text: def.text,
+				WindowsVirtualKeyCode: def.vk, NativeVirtualKeyCode: def.vk,
+			}); err != nil {
+				return err
+			}
+			_, err := cdp.Call(ctx, t, dispatchKeyEvent, input.DispatchKeyEventParams{
+				Type: input.DispatchKeyEventTypeKeyUp, Key: def.key, Code: def.code,
+				WindowsVirtualKeyCode: def.vk, NativeVirtualKeyCode: def.vk,
+			})
 			return err
-		}
-		_, err := cdp.Call(ctx, t, dispatchKeyEvent, input.DispatchKeyEventParams{
-			Type: input.DispatchKeyEventTypeKeyUp, Key: def.key, Code: def.code,
-			WindowsVirtualKeyCode: def.vk, NativeVirtualKeyCode: def.vk,
-		})
-		return err
-	}))
+		}))
+	})
 }
 
 // Scroll sends a wheel event at viewport CSS coordinates. Positive deltaY

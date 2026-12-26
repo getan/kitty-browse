@@ -5,6 +5,7 @@ package browserhost
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/getan/kitty-browse/internal/action"
+	"github.com/getan/kitty-browse/internal/browser"
 	"github.com/getan/kitty-browse/internal/control"
 )
 
@@ -111,6 +113,61 @@ func TestOperatorInputDuringPauseIntegration(t *testing.T) {
 	}
 	if got := hostActionRaw(t, ctx, h.Socket(), `{"id":"bad","action":"operator.input","params":{}}`); got.OK {
 		t.Fatal("manual input became accessible via the public socket")
+	}
+}
+
+func TestCanceledOperatorInputReleasesGateWithoutResumingIntegration(t *testing.T) {
+	opts := DefaultOptions()
+	opts.Chrome, opts.URL, opts.Private, opts.Socket = hostChrome(t), "about:blank", true, hostTempSocket(t)
+	h := startHost(t, opts)
+	info := h.bridge.Load().Info
+	if len(info.Tabs) != 1 {
+		t.Fatalf("tabs = %+v", info.Tabs)
+	}
+	tab := info.Tabs[0]
+	target := action.Target{BrowserID: info.BrowserID, TabID: tab.ID, TargetID: tab.TargetID}
+	h.bridge.Pause("captcha")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan struct{})
+	result := make(chan error, 1)
+	calls := 0
+	go func() {
+		result <- h.bridge.ManualTarget(ctx, target, func(*browser.Session) error {
+			calls++
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+	}()
+	select {
+	case <-started:
+	case err := <-result:
+		t.Fatalf("manual input did not start: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("manual input did not start")
+	}
+	if state := h.bridge.Interaction(); !state.Busy || !state.Paused || state.Action != "operator.input" {
+		t.Fatalf("manual input state = %+v", state)
+	}
+	var actionErr *action.Error
+	if err := h.bridge.ManualTarget(context.Background(), target, func(*browser.Session) error { return nil }); !errors.As(err, &actionErr) || actionErr.Code != "target_busy" {
+		t.Fatalf("overlapping manual input = %v, want target_busy", err)
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled input = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled input did not release its interaction")
+	}
+	if state := h.bridge.Interaction(); state.Busy || !state.Paused || calls != 1 {
+		t.Fatalf("input completion state = %+v, calls=%d", state, calls)
+	}
+	if err := h.bridge.ManualTarget(context.Background(), target, func(*browser.Session) error { return nil }); err != nil {
+		t.Fatalf("input gate remained held: %v", err)
 	}
 }
 
